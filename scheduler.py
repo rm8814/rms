@@ -258,6 +258,20 @@ def stop_scheduler():
             log.info("Scheduler stopped")
 
 
+def get_scheduler_jobs() -> list[dict]:
+    """Return a list of dicts describing current scheduler jobs, for UI display."""
+    if _scheduler is None or not _scheduler.running:
+        return []
+    jobs = []
+    for job in _scheduler.get_jobs():
+        jobs.append({
+            "id": job.id,
+            "next_run": job.next_run_time,
+            "trigger": str(job.trigger),
+        })
+    return jobs
+
+
 if __name__ == "__main__":
     import time
     logging.basicConfig(

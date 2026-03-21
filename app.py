@@ -91,6 +91,23 @@ st.markdown("""
 def render_system_status():
     st.subheader("System Status")
 
+    # Scheduler Status
+    from scheduler import get_scheduler_jobs
+    from config import to_wib_str
+    jobs = get_scheduler_jobs()
+    st.markdown("**Scheduler**")
+    if not jobs:
+        st.warning("Scheduler is not running.")
+    else:
+        import pandas as pd
+        df_jobs = pd.DataFrame(jobs)
+        df_jobs["next_run"] = df_jobs["next_run"].apply(
+            lambda t: to_wib_str(t.isoformat()) if t else "—"
+        )
+        df_jobs.columns = ["Job", "Next Run (WIB)", "Trigger"]
+        st.dataframe(df_jobs, width="stretch", hide_index=True)
+    st.markdown("---")
+
     conn = get_connection()
 
     from db import get_active_properties
