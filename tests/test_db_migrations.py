@@ -79,3 +79,73 @@ class TestNoBobSnapshotsTable:
         ).fetchall()}
         conn.close()
         assert "bob_snapshots" not in tables
+
+
+class TestSchemaMigrations:
+    def test_schema_migrations_table_created(self, tmp_db):
+        """After migrate_db(), schema_migrations table must exist."""
+        init_db(tmp_db)
+        migrate_db(tmp_db)
+        conn = get_connection(tmp_db)
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        conn.close()
+        assert "schema_migrations" in tables
+
+    def test_versioned_migrations_recorded(self, tmp_db):
+        """At least one version row must exist in schema_migrations after migrate_db()."""
+        init_db(tmp_db)
+        migrate_db(tmp_db)
+        conn = get_connection(tmp_db)
+        count = conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        conn.close()
+        assert count >= 1
+
+    def test_migration_idempotency(self, tmp_db):
+        """Running migrate_db() twice must not raise and must produce the same rows."""
+        init_db(tmp_db)
+        migrate_db(tmp_db)
+        conn = get_connection(tmp_db)
+        count_first = conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        conn.close()
+
+        migrate_db(tmp_db)  # second call — must not raise
+        conn = get_connection(tmp_db)
+        count_second = conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        conn.close()
+        assert count_first == count_second
+
+    def test_endpoint_rename_migration(self, tmp_db):
+        """If ingest_log has a row with endpoint='telegram_digest', after migrate_db() it becomes 'owner_digest'."""
+        init_db(tmp_db)
+        conn = get_connection(tmp_db)
+        conn.execute("""
+            INSERT INTO ingest_log (property_id, endpoint, status, rows_upserted, ran_at)
+            VALUES ('p1', 'telegram_digest', 'ok', 1, '2024-01-01T00:00:00')
+        """)
+        conn.commit()
+        conn.close()
+
+        migrate_db(tmp_db)
+
+        conn = get_connection(tmp_db)
+        row = conn.execute(
+            "SELECT endpoint FROM ingest_log WHERE property_id='p1'"
+        ).fetchone()
+        conn.close()
+        assert row["endpoint"] == "owner_digest"
+
+    def test_anomaly_alerts_table_created(self, tmp_db):
+        """After migrate_db(), anomaly_alerts table exists with correct columns."""
+        init_db(tmp_db)
+        migrate_db(tmp_db)
+        conn = get_connection(tmp_db)
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        assert "anomaly_alerts" in tables
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(anomaly_alerts)").fetchall()}
+        conn.close()
+        expected_cols = {"id", "property_id", "alert_type", "alert_date", "value", "threshold", "sent_at"}
+        assert expected_cols.issubset(cols)
