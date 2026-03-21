@@ -1,4 +1,5 @@
 rehat.db
+rehat_scheduler.db
 __pycache__/
 *.pyc
 *.db
