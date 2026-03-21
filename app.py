@@ -39,8 +39,10 @@ if not st.session_state.authenticated:
     </style>
     """, unsafe_allow_html=True)
     st.markdown("## 🏨 REHAT Command Center")
-    pw = st.text_input("Password", type="password", key="login_pw")
-    if st.button("Login", type="primary"):
+    with st.form("login_form"):
+        pw = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Login", type="primary")
+    if submitted:
         if pw == _APP_PASSWORD:
             st.session_state.authenticated = True
             st.rerun()
