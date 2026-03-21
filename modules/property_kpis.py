@@ -688,8 +688,8 @@ def render():
 
     st.divider()
     st.subheader("Forecast")
-    tab_forecast, tab_overview, tab_events = st.tabs([
-        "Statistical Forecast", "90 Day Overview", "Calendar Events",
+    tab_forecast, tab_overview, tab_pricing, tab_events = st.tabs([
+        "Statistical Forecast", "90 Day Overview", "Rate Recommendations", "Calendar Events",
     ])
 
     # ── Statistical Forecast ──────────────────────────────────────────────────
@@ -886,6 +886,84 @@ def render():
                     hide_index=True,
                     height=35 * len(df_disp) + 38,  # show all 90 rows, no scroll cap
                 )
+
+    # ── Rate Recommendations ──────────────────────────────────────────────────
+    with tab_pricing:
+        from modules.forecasting import _build_forecast, _get_pricing, _DOW_MULT_KEYS
+        from db import get_db
+
+        pricing = _get_pricing(conn, selected_id)
+
+        st.markdown("**Rate Settings**")
+        with st.form("pricing_form_kpis"):
+            pcols = st.columns([2, 1, 1, 1, 1, 1, 1, 1])
+            base_rate = pcols[0].number_input(
+                "Base Rate (Sun) — IDR",
+                value=float(pricing["base_rate"]),
+                min_value=0.0, step=10_000.0, format="%.0f",
+            )
+            dow_order = [("Mon","mon_mult"), ("Tue","tue_mult"), ("Wed","wed_mult"),
+                         ("Thu","thu_mult"), ("Fri","fri_mult"), ("Sat","sat_mult"),
+                         ("Sun","sun_mult")]
+            new_mults = {}
+            for i, (label, key) in enumerate(dow_order):
+                new_mults[key] = pcols[i + 1].number_input(
+                    f"{label} ×",
+                    value=float(pricing.get(key, 1.0)),
+                    min_value=0.1, max_value=5.0, step=0.05, format="%.2f",
+                )
+            if st.form_submit_button("💾 Save Rate Settings", type="primary"):
+                with get_db() as wconn:
+                    wconn.execute("""
+                        INSERT INTO property_pricing
+                            (property_id, base_rate, sun_mult, mon_mult, tue_mult,
+                             wed_mult, thu_mult, fri_mult, sat_mult, updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,datetime('now'))
+                        ON CONFLICT(property_id) DO UPDATE SET
+                            base_rate=excluded.base_rate,
+                            sun_mult=excluded.sun_mult, mon_mult=excluded.mon_mult,
+                            tue_mult=excluded.tue_mult, wed_mult=excluded.wed_mult,
+                            thu_mult=excluded.thu_mult, fri_mult=excluded.fri_mult,
+                            sat_mult=excluded.sat_mult, updated_at=excluded.updated_at
+                    """, (
+                        selected_id, base_rate,
+                        new_mults["sun_mult"], new_mults["mon_mult"], new_mults["tue_mult"],
+                        new_mults["wed_mult"], new_mults["thu_mult"], new_mults["fri_mult"],
+                        new_mults["sat_mult"],
+                    ))
+                pricing = dict(pricing, base_rate=base_rate, **new_mults)
+                st.success("✓ Rate settings saved")
+                st.rerun()
+
+        st.divider()
+        st.markdown("**90-Day Rate Schedule**")
+
+        ov_from = date.today()
+        ov_to   = ov_from + timedelta(days=89)
+        df_rates = _build_forecast(conn, selected_id, prop, ov_from, ov_to)
+
+        if df_rates.empty:
+            st.info("No forecast data available — ingest data first.")
+        elif not pricing["base_rate"]:
+            st.info("Set a base rate above to see recommendations.")
+        else:
+            def _rec_rate(row):
+                return round(
+                    pricing["base_rate"]
+                    * pricing.get(_DOW_MULT_KEYS.get(row["dow"], "sun_mult"), 1.0)
+                    * row["event_mult"]
+                )
+            df_rates["rec_rate"] = df_rates.apply(_rec_rate, axis=1)
+
+            rate_disp = df_rates[["date","dow","rec_rate","event_mult","event"]].copy()
+            rate_disp.columns = ["Date","DOW","Rec. Rate","Event Mult","Event"]
+            rate_disp["Rec. Rate"]   = rate_disp["Rec. Rate"].map(_fmt_idr)
+            rate_disp["Event Mult"]  = rate_disp["Event Mult"].map(
+                lambda v: f"{v:.2f}×" if v != 1.0 else "—"
+            )
+            rate_disp["Event"]       = rate_disp["Event"].fillna("—")
+            st.dataframe(rate_disp, use_container_width=True, hide_index=True,
+                         height=35 * len(rate_disp) + 38)
 
     # ── Calendar Events ───────────────────────────────────────────────────────
     with tab_events:
