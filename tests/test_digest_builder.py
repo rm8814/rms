@@ -1,14 +1,17 @@
 """
 tests/test_digest_builder.py — Unit tests for notifications/digest_builder.py
 
-Uses in-memory SQLite with seeded data to test query_owner_digest
-and format_owner_message across all branching paths.
+Uses in-memory SQLite with seeded data to test query_owner_digest,
+format_owner_message, and query_gm_digest across all branching paths.
 """
 
 import sqlite3
 import pytest
 from datetime import date, timedelta
-from notifications.digest_builder import query_owner_digest, format_owner_message
+from notifications.digest_builder import (
+    query_owner_digest, format_owner_message,
+    query_gm_digest, format_gm_message,
+)
 
 
 # ── In-memory DB fixture ───────────────────────────────────────────────────────
@@ -291,3 +294,83 @@ class TestFormatOwnerMessage:
     def test_footer_present(self):
         msg = format_owner_message(_base_data())
         assert "REHAT Command Center" in msg
+
+
+# ── Tests for query_gm_digest ─────────────────────────────────────────────────
+
+class TestQueryGmDigest:
+    def test_query_gm_digest_no_data(self):
+        """No daily_snapshot rows → returns dict with zeros/None."""
+        conn = _make_conn()
+        report_date = date(2024, 3, 15)
+        data = query_gm_digest(conn, "p1", report_date)
+
+        assert data["prop_name"] == "Hotel Bali"
+        assert data["data_missing"] is True
+        assert data["yesterday_revenue"] == 0.0
+        assert data["yesterday_occ"] == 0.0
+        assert data["yesterday_adr"] == 0.0
+        assert data["mtd_revenue"] == 0.0
+        assert data["bob_7d_rooms"] == 0
+
+    def test_query_gm_digest_partial_data(self):
+        """Snapshot exists but no budget → budget fields None."""
+        conn = _make_conn()
+        report_date = date(2024, 3, 15)
+        yesterday = report_date - timedelta(days=1)
+        _add_snapshot(conn, "p1", yesterday, revenue=3_000_000, occ=70.0, adr=280_000)
+
+        data = query_gm_digest(conn, "p1", report_date)
+
+        assert data["data_missing"] is False
+        assert data["yesterday_revenue"] == pytest.approx(3_000_000)
+        assert data["yesterday_occ"] == pytest.approx(70.0)
+        assert data["yesterday_adr"] == pytest.approx(280_000)
+        assert data["mtd_budget"] is None
+        assert data["mtd_attainment_pct"] is None
+
+    def test_query_gm_digest_no_budget(self):
+        """Snapshot exists, no budgets row → mtd_budget None."""
+        conn = _make_conn()
+        report_date = date(2024, 3, 15)
+        yesterday = report_date - timedelta(days=1)
+        # Add several MTD snapshots but no budget
+        for i in range(14):
+            _add_snapshot(conn, "p1", date(2024, 3, 1) + timedelta(days=i))
+        _add_snapshot(conn, "p1", yesterday, revenue=2_000_000, occ=60.0, adr=250_000)
+
+        data = query_gm_digest(conn, "p1", report_date)
+
+        assert data["mtd_budget"] is None
+        assert data["mtd_revenue"] > 0.0
+
+    def test_query_gm_digest_happy_path(self):
+        """Full data: snapshot + budget + BOB rows → all fields populated, BOB covers report_date through report_date+6."""
+        conn = _make_conn()
+        report_date = date(2024, 3, 15)
+        yesterday = report_date - timedelta(days=1)
+
+        # Add MTD snapshots (Mar 1 through yesterday)
+        for i in range(14):
+            _add_snapshot(conn, "p1", date(2024, 3, 1) + timedelta(days=i), revenue=2_000_000)
+
+        # Budget: 31M for March → 1M/day
+        _add_budget(conn, "p1", 2024, 3, 31_000_000)
+
+        # BOB: 5 nights in the 7-night window
+        for i in range(5):
+            _add_bob(conn, "p1", report_date + timedelta(days=i), booking_number=f"BK{i:03d}")
+
+        data = query_gm_digest(conn, "p1", report_date)
+
+        assert data["data_missing"] is False
+        assert data["prop_name"] == "Hotel Bali"
+        assert data["yesterday_revenue"] == pytest.approx(2_000_000)
+        assert data["mtd_budget"] is not None
+        assert data["mtd_attainment_pct"] is not None
+        assert data["bob_7d_rooms"] == 5
+        # BOB coverage: only report_date through report_date+6
+        assert all(
+            str(report_date) <= d <= str(report_date + timedelta(days=6))
+            for d in data["bob_by_date"]
+        )
