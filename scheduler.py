@@ -50,6 +50,12 @@ from config import scheduler as scheduler_config, PropertyConfig
 from db import init_db, migrate_db, get_active_properties, get_connection, log_ingest
 from ingestion.services import ingest_services, rebuild_snapshots_from_raw
 from ingestion.bookings import ingest_bookings
+from notifications.digest_builder import (
+    query_owner_digest, format_owner_message,
+    query_gm_digest, format_gm_message,
+)
+from notifications.telegram_client import send_message, SendResult
+from notifications.alerting import send_anomaly_alerts
 
 log = logging.getLogger(__name__)
 
@@ -97,35 +103,28 @@ def _run_ingest():
             log.error(f"[{prop.id}] Bookings ingest failed: {e}", exc_info=True)
 
 
-def send_owner_digests():
-    """
-    APScheduler job — fires every Sunday 19:00 Asia/Jakarta.
-    Sends the weekly owner digest to all enabled notification rows.
-    Results are recorded in ingest_log (endpoint='telegram_digest').
-    """
-    from notifications.digest_builder import query_owner_digest, format_owner_message
-    from notifications.telegram_client import send_message, SendResult
-
+def _send_digests(audience: str, report_date, query_fn, format_fn, log_endpoint: str):
+    """Shared loop: fetch enabled notification rows for audience, query digest, send, log."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
-        log.error("[digest] TELEGRAM_BOT_TOKEN not set — skipping owner digest")
+        log.warning("TELEGRAM_BOT_TOKEN not set — skipping %s digest", log_endpoint)
         return
 
     today = date.today()
-    week_start = today - timedelta(days=6)   # Sunday − 6 = Monday of this week
     ran_at = datetime.utcnow().isoformat()
 
     conn = get_connection()
     try:
         rows = conn.execute(
             "SELECT id, property_id, chat_id, label FROM notifications "
-            "WHERE audience='owner' AND enabled=1"
+            "WHERE audience=? AND enabled=1",
+            (audience,)
         ).fetchall()
 
         for row in rows:
             try:
-                data = query_owner_digest(conn, row["property_id"], week_start)
-                text = format_owner_message(data)
+                data = query_fn(conn, row["property_id"], report_date)
+                text = format_fn(data)
                 result = send_message(token, row["chat_id"], text)
 
                 if result in (SendResult.BAD_ID, SendResult.BLOCKED):
@@ -138,15 +137,15 @@ def send_owner_digests():
                     )
                     conn.commit()
                     log_ingest(
-                        row["property_id"], "telegram_digest",
-                        week_start, today, "error", 0,
+                        row["property_id"], log_endpoint,
+                        report_date, today, "error", 0,
                         f"chat_id disabled: {result.value}", ran_at,
                     )
                 else:
-                    status = "partial" if data["data_partial"] or data["data_missing"] else "ok"
+                    status = "partial" if data.get("data_partial") or data.get("data_missing") else "ok"
                     log_ingest(
-                        row["property_id"], "telegram_digest",
-                        week_start, today, status, 1, None, ran_at,
+                        row["property_id"], log_endpoint,
+                        report_date, today, status, 1, None, ran_at,
                     )
                     log.info(
                         f"[digest] sent to {row['label']} ({row['property_id']}): {status}"
@@ -157,11 +156,44 @@ def send_owner_digests():
                     f"[digest] failed for notification {row['id']} ({row['label']}): {e}"
                 )
                 log_ingest(
-                    row["property_id"], "telegram_digest",
-                    week_start, today, "error", 0, str(e), ran_at,
+                    row["property_id"], log_endpoint,
+                    report_date, today, "error", 0, str(e), ran_at,
                 )
     finally:
         conn.close()
+
+
+def send_owner_digests():
+    """
+    APScheduler job — fires every Sunday 19:00 Asia/Jakarta.
+    Sends the weekly owner digest to all enabled notification rows.
+    Results are recorded in ingest_log (endpoint='owner_digest').
+    """
+    today = date.today()
+    week_start = today - timedelta(days=6)   # Sunday − 6 = Monday of this week
+    _send_digests(
+        audience="owner",
+        report_date=week_start,
+        query_fn=query_owner_digest,
+        format_fn=format_owner_message,
+        log_endpoint="owner_digest",
+    )
+
+
+def send_gm_digests():
+    """
+    APScheduler job — fires daily 07:00 Asia/Jakarta.
+    Sends the GM daily digest to all enabled GM notification rows.
+    Results are recorded in ingest_log (endpoint='gm_digest').
+    """
+    today = date.today()
+    _send_digests(
+        audience="gm",
+        report_date=today,
+        query_fn=query_gm_digest,
+        format_fn=format_gm_message,
+        log_endpoint="gm_digest",
+    )
 
 
 def start_scheduler():
@@ -192,6 +224,26 @@ def start_scheduler():
             ),
             id="owner_digest",
             misfire_grace_time=3600,
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            send_gm_digests,
+            trigger=CronTrigger(
+                hour=7, minute=0,
+                timezone=pytz.timezone("Asia/Jakarta"),
+            ),
+            id="gm_digest",
+            misfire_grace_time=3600,
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            send_anomaly_alerts,
+            trigger=CronTrigger(
+                hour=7, minute=15,
+                timezone=pytz.timezone("Asia/Jakarta"),
+            ),
+            id="anomaly_check",
+            max_instances=1,
             replace_existing=True,
         )
         _scheduler.start()
