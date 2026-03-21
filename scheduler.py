@@ -12,18 +12,36 @@ Jobs:
   ├─────────────────────────────────────────────────────────────┤
   │ owner_digest  CronTrigger(Sun 19:00 Asia/Jakarta)            │
   │   → send_owner_digests()                                     │
-  │   → notifications WHERE audience='owner' AND enabled=1       │
+  │   → _send_digests(audience='owner', ...)                     │
   │   → query_owner_digest → format_owner_message                │
-  │   → Telegram Bot API → log_ingest (ingest_log)               │
+  │   → Telegram Bot API → log_ingest(endpoint='owner_digest')   │
+  ├─────────────────────────────────────────────────────────────┤
+  │ gm_digest  CronTrigger(daily 07:00 Asia/Jakarta)             │
+  │   → send_gm_digests()                                        │
+  │   → _send_digests(audience='gm', ...)                        │
+  │   → query_gm_digest → format_gm_message                     │
+  │   → Telegram Bot API → log_ingest(endpoint='gm_digest')      │
+  ├─────────────────────────────────────────────────────────────┤
+  │ anomaly_check  CronTrigger(daily 07:15 Asia/Jakarta)         │
+  │   → send_anomaly_alerts()                                    │
+  │   → detect_anomalies per property                            │
+  │   → Telegram Bot API → log_ingest(endpoint='anomaly_alert')  │
   └─────────────────────────────────────────────────────────────┘
+
+  _send_digests(audience, report_date, query_fn, format_fn, log_endpoint)
+    Shared loop used by both send_owner_digests() and send_gm_digests().
+    Fetches enabled notification rows, calls query_fn + format_fn, sends,
+    auto-disables on BAD_ID/BLOCKED, logs to ingest_log.
 """
 
 import logging
 import os
 import threading
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pytz
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -34,6 +52,8 @@ from ingestion.services import ingest_services, rebuild_snapshots_from_raw
 from ingestion.bookings import ingest_bookings
 
 log = logging.getLogger(__name__)
+
+SCHEDULER_DB_PATH = Path(__file__).parent / "rehat_scheduler.db"
 
 _scheduler: BackgroundScheduler = None
 _lock = threading.Lock()
@@ -151,7 +171,10 @@ def start_scheduler():
         if _scheduler is not None and _scheduler.running:
             return
 
-        _scheduler = BackgroundScheduler(daemon=True)
+        jobstores = {
+            "default": SQLAlchemyJobStore(url=f"sqlite:///{SCHEDULER_DB_PATH}")
+        }
+        _scheduler = BackgroundScheduler(jobstores=jobstores, daemon=True)
         _scheduler.add_job(
             _run_ingest,
             trigger=IntervalTrigger(minutes=scheduler_config.interval_minutes),
@@ -159,6 +182,7 @@ def start_scheduler():
             next_run_time=datetime.now(),
             max_instances=1,
             coalesce=True,
+            replace_existing=True,
         )
         _scheduler.add_job(
             send_owner_digests,
@@ -167,6 +191,7 @@ def start_scheduler():
                 timezone=pytz.timezone("Asia/Jakarta"),
             ),
             id="owner_digest",
+            misfire_grace_time=3600,
             replace_existing=True,
         )
         _scheduler.start()
