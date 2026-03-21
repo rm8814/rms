@@ -508,6 +508,28 @@ def migrate_db(db_path: Path = DB_PATH):
         conn.commit()
         print("Migration v012: created anomaly_alerts table")
 
+    # v013: create property_pricing table (base rate + DOW multipliers)
+    if not conn.execute(
+        "SELECT version FROM schema_migrations WHERE version=?", ("v013_property_pricing",)
+    ).fetchone():
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS property_pricing (
+                property_id TEXT PRIMARY KEY,
+                base_rate   REAL NOT NULL DEFAULT 0,
+                sun_mult    REAL NOT NULL DEFAULT 1.0,
+                mon_mult    REAL NOT NULL DEFAULT 1.0,
+                tue_mult    REAL NOT NULL DEFAULT 1.0,
+                wed_mult    REAL NOT NULL DEFAULT 1.0,
+                thu_mult    REAL NOT NULL DEFAULT 1.0,
+                fri_mult    REAL NOT NULL DEFAULT 1.0,
+                sat_mult    REAL NOT NULL DEFAULT 1.0,
+                updated_at  TEXT
+            )
+        """)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('v013_property_pricing', datetime('now'))")
+        conn.commit()
+        print("Migration v013: created property_pricing table")
+
     conn.close()
 
 

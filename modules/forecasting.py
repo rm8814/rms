@@ -14,13 +14,23 @@ import plotly.graph_objects as go
 from datetime import date, timedelta
 from calendar import monthrange
 
-from db import get_connection, get_active_properties
+from db import get_connection, get_active_properties, get_db
 from modules.property_kpis import _fmt_idr, _fmt_pct, _month_range
 from ingestion.bookings import get_bob_series, get_bob_summary
 
 MONTHS = ["Jan","Feb","Mar","Apr","May","Jun",
           "Jul","Aug","Sep","Oct","Nov","Dec"]
 DOW_LABELS = {0:"Sun",1:"Mon",2:"Tue",3:"Wed",4:"Thu",5:"Fri",6:"Sat"}
+
+_DOW_MULT_KEYS = {
+    "Sun": "sun_mult", "Mon": "mon_mult", "Tue": "tue_mult", "Wed": "wed_mult",
+    "Thu": "thu_mult", "Fri": "fri_mult", "Sat": "sat_mult",
+}
+_PRICING_DEFAULTS = {
+    "base_rate": 0,
+    "sun_mult": 1.0, "mon_mult": 1.0, "tue_mult": 1.0, "wed_mult": 1.0,
+    "thu_mult": 1.0, "fri_mult": 1.0, "sat_mult": 1.0,
+}
 
 
 # ── Statistical forecast helpers ──────────────────────────────────────────────
@@ -53,6 +63,16 @@ def _get_calendar_events(conn, date_from: date, date_to: date) -> dict:
         ORDER BY date
     """, (str(date_from), str(date_to))).fetchall()
     return {r["date"]: {"name": r["name"], "impact": r["impact"]} for r in rows}
+
+
+def _get_pricing(conn, prop_id: str) -> dict:
+    """Return property_pricing row as dict, or defaults if not set."""
+    row = conn.execute(
+        "SELECT * FROM property_pricing WHERE property_id=?", (prop_id,)
+    ).fetchone()
+    if row:
+        return dict(row)
+    return dict(_PRICING_DEFAULTS, property_id=prop_id)
 
 
 def _get_current_adr(conn, prop_id: str, date_from: date, date_to: date) -> float:
@@ -165,6 +185,7 @@ def _build_forecast(conn, prop_id: str, prop: dict,
         rows.append({
             "date":             str(cursor),
             "dow":              DOW_LABELS.get(dow_w, "?"),
+            "event_mult":       mult,
             "bob_rooms":        bob_rooms,
             "bob_occ":          round(bob_occ, 1),
             "bob_adr":          round(bob_adr) if bob_rooms > 0 else 0,
@@ -436,6 +457,63 @@ def render():
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
+                # ── Rate Recommendations ──────────────────────────────────────────
+                st.divider()
+                st.markdown("**Rate Recommendations**")
+
+                conn2 = get_connection()
+                pricing = _get_pricing(conn2, selected_id)
+                conn2.close()
+
+                with st.form("pricing_form"):
+                    pcols = st.columns([2, 1, 1, 1, 1, 1, 1, 1])
+                    base_rate = pcols[0].number_input(
+                        "Base Rate (Sun) — IDR",
+                        value=float(pricing["base_rate"]),
+                        min_value=0.0, step=10_000.0, format="%.0f",
+                    )
+                    dow_order = [("Mon","mon_mult"), ("Tue","tue_mult"), ("Wed","wed_mult"),
+                                 ("Thu","thu_mult"), ("Fri","fri_mult"), ("Sat","sat_mult"),
+                                 ("Sun","sun_mult")]
+                    new_mults = {}
+                    for i, (label, key) in enumerate(dow_order):
+                        new_mults[key] = pcols[i + 1].number_input(
+                            f"{label} ×",
+                            value=float(pricing.get(key, 1.0)),
+                            min_value=0.1, max_value=5.0, step=0.05, format="%.2f",
+                        )
+                    if st.form_submit_button("💾 Save Rate Settings", type="primary"):
+                        with get_db() as wconn:
+                            wconn.execute("""
+                                INSERT INTO property_pricing
+                                    (property_id, base_rate, sun_mult, mon_mult, tue_mult,
+                                     wed_mult, thu_mult, fri_mult, sat_mult, updated_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,datetime('now'))
+                                ON CONFLICT(property_id) DO UPDATE SET
+                                    base_rate=excluded.base_rate,
+                                    sun_mult=excluded.sun_mult, mon_mult=excluded.mon_mult,
+                                    tue_mult=excluded.tue_mult, wed_mult=excluded.wed_mult,
+                                    thu_mult=excluded.thu_mult, fri_mult=excluded.fri_mult,
+                                    sat_mult=excluded.sat_mult, updated_at=excluded.updated_at
+                            """, (
+                                selected_id, base_rate,
+                                new_mults["sun_mult"], new_mults["mon_mult"], new_mults["tue_mult"],
+                                new_mults["wed_mult"], new_mults["thu_mult"], new_mults["fri_mult"],
+                                new_mults["sat_mult"],
+                            ))
+                        pricing = dict(pricing, base_rate=base_rate, **new_mults)
+                        st.success("✓ Rate settings saved")
+                        st.rerun()
+
+                # Compute recommended rate per date: base × DOW_mult × event_mult
+                def _rec_rate(row):
+                    br = pricing["base_rate"]
+                    if not br:
+                        return None
+                    return round(br * pricing.get(_DOW_MULT_KEYS.get(row["dow"], "sun_mult"), 1.0) * row["event_mult"])
+
+                df_fc["rec_rate"] = df_fc.apply(_rec_rate, axis=1)
+
                 # Pickup d-1: bookings created YESTERDAY, grouped by check_in (arrival date)
                 yesterday_str = str(date.today() - timedelta(days=1))
                 d1_rows = conn.execute("""
@@ -452,15 +530,16 @@ def render():
                 d1_map = {r["arrival_date"]: r["rooms_picked_up"] for r in d1_rows}
 
                 # Detail table — all rows, requested column order
-                display = df_fc[["date","dow",
+                display = df_fc[["date","dow","rec_rate",
                                   "bob_rooms","bob_occ","bob_adr","bob_revenue",
                                   "forecast_rooms","forecast_occ","forecast_adr","forecast_revpar","forecast_revenue",
                                   "event"]].copy()
-                display.columns = ["Date","DOW",
+                display.columns = ["Date","DOW","Rec. Rate",
                                    "BOB Rooms","BOB Occ%","BOB ADR","BOB Revenue",
                                    "Fcst Rooms","Fcst Occ%","Fcst ADR","Fcst RevPAR","Fcst Revenue",
                                    "Event"]
                 display["Pickup d-1"] = display["Date"].map(lambda d: f"+{d1_map[d]}" if d1_map.get(d, 0) > 0 else str(d1_map.get(d, 0)))
+                display["Rec. Rate"]     = display["Rec. Rate"].map(lambda v: _fmt_idr(v) if v else "—")
                 display["BOB Occ%"]      = display["BOB Occ%"].map(lambda v: f"{v:.1f}%")
                 display["BOB ADR"]       = display["BOB ADR"].map(_fmt_idr)
                 display["BOB Revenue"]   = display["BOB Revenue"].map(_fmt_idr)
@@ -469,7 +548,7 @@ def render():
                 display["Fcst RevPAR"]   = display["Fcst RevPAR"].map(_fmt_idr)
                 display["Fcst Revenue"]  = display["Fcst Revenue"].map(_fmt_idr)
                 display["Event"]         = display["Event"].fillna("—")
-                display = display[["Date","DOW",
+                display = display[["Date","DOW","Rec. Rate",
                                    "BOB Rooms","BOB Occ%","BOB ADR","BOB Revenue",
                                    "Fcst Rooms","Fcst Occ%","Fcst ADR","Fcst RevPAR","Fcst Revenue",
                                    "Pickup d-1","Event"]]
