@@ -1,5 +1,5 @@
 """
-notifications/digest_builder.py — Build owner digest content from SQLite data.
+notifications/digest_builder.py — Build owner and GM digest content from SQLite data.
 
 Data flow for query_owner_digest:
   properties             → prop_name
@@ -8,6 +8,13 @@ Data flow for query_owner_digest:
   daily_snapshot (LY MTD)→ lyy_mtd_revenue
   budgets                → monthly revenue_target → pro-rate to week + MTD
   bookings_on_books      → bob_30d_rooms (COUNT of room-nights, next 30 days)
+
+Data flow for query_gm_digest:
+  properties             → prop_name
+  daily_snapshot (yesterday) → revenue, occupancy, ADR
+  daily_snapshot (MTD)       → mtd_revenue
+  budgets                    → mtd_budget (pro-rated)
+  bookings_on_books (BOB)    → room-nights for report_date through report_date+6
 """
 
 import calendar
@@ -180,6 +187,147 @@ def format_owner_message(data: dict) -> str:
         )
 
     lines.append(f"🔮 BOB 30d:    {data['bob_30d_rooms']} room-nights")
+    lines.append("")
+    lines.append("_REHAT Command Center_")
+
+    return "\n".join(lines)
+
+
+def query_gm_digest(conn, prop_id: str, report_date) -> dict:
+    """
+    Query data for GM daily digest.
+    report_date: date for which to build the digest (today at 07:00 WIB).
+
+    - Historical: report_date - 1 (yesterday, closed)
+    - MTD: report_date.replace(day=1) through report_date - 1
+    - BOB: report_date through report_date + 6 (7 nights)
+    """
+    yesterday = report_date - timedelta(days=1)
+    mtd_start = report_date.replace(day=1)
+
+    # ── prop_name ─────────────────────────────────────────────────────────────
+    row = conn.execute(
+        "SELECT name FROM properties WHERE id=?", (prop_id,)
+    ).fetchone()
+    prop_name = row["name"] if row else prop_id
+
+    # ── Yesterday snapshot ────────────────────────────────────────────────────
+    snap = conn.execute("""
+        SELECT revenue_total, occupancy_pct, adr
+        FROM daily_snapshot
+        WHERE property_id=? AND date=?
+    """, (prop_id, str(yesterday))).fetchone()
+
+    yesterday_revenue = snap["revenue_total"] or 0.0 if snap else 0.0
+    yesterday_occ     = snap["occupancy_pct"] or 0.0 if snap else 0.0
+    yesterday_adr     = snap["adr"] or 0.0 if snap else 0.0
+    data_missing      = snap is None
+
+    # ── MTD revenue ───────────────────────────────────────────────────────────
+    mtd_rows = conn.execute("""
+        SELECT COALESCE(SUM(revenue_total), 0) as mtd_revenue
+        FROM daily_snapshot
+        WHERE property_id=? AND date BETWEEN ? AND ?
+    """, (prop_id, str(mtd_start), str(yesterday))).fetchone()
+    mtd_revenue = mtd_rows["mtd_revenue"] or 0.0 if mtd_rows else 0.0
+
+    # ── Budget (pro-rated MTD) ────────────────────────────────────────────────
+    budget_row = conn.execute("""
+        SELECT revenue_target FROM budgets
+        WHERE property_id=? AND year=? AND month=?
+    """, (prop_id, report_date.year, report_date.month)).fetchone()
+
+    days_in_month = calendar.monthrange(report_date.year, report_date.month)[1]
+    days_elapsed  = yesterday.day  # days elapsed in month through yesterday
+
+    if budget_row and budget_row["revenue_target"]:
+        monthly_budget = float(budget_row["revenue_target"])
+        mtd_budget     = monthly_budget / days_in_month * days_elapsed
+    else:
+        monthly_budget = None
+        mtd_budget     = None
+
+    mtd_attainment_pct = (mtd_revenue / mtd_budget * 100) if mtd_budget else None
+
+    # ── BOB: next 7 nights (report_date through report_date + 6) ─────────────
+    bob_end = report_date + timedelta(days=6)
+    bob_rows = conn.execute("""
+        SELECT stay_date, COUNT(*) as room_nights
+        FROM bookings_on_books
+        WHERE property_id=? AND stay_date BETWEEN ? AND ?
+        GROUP BY stay_date
+        ORDER BY stay_date
+    """, (prop_id, str(report_date), str(bob_end))).fetchall()
+
+    bob_by_date = {r["stay_date"]: r["room_nights"] for r in bob_rows}
+    bob_7d_rooms = sum(bob_by_date.values())
+
+    return {
+        "prop_name":           prop_name,
+        "report_date":         report_date,
+        "yesterday":           yesterday,
+        "yesterday_revenue":   yesterday_revenue,
+        "yesterday_occ":       yesterday_occ,
+        "yesterday_adr":       yesterday_adr,
+        "mtd_revenue":         mtd_revenue,
+        "mtd_budget":          mtd_budget,
+        "mtd_attainment_pct":  mtd_attainment_pct,
+        "bob_7d_rooms":        bob_7d_rooms,
+        "bob_by_date":         bob_by_date,
+        "data_missing":        data_missing,
+    }
+
+
+def format_gm_message(data: dict) -> str:
+    """Format GM daily digest as Telegram message."""
+    safe_name = data["prop_name"].replace("*", "").replace("_", " ")
+    rpt = data["report_date"]
+
+    header = (
+        f"📋 *{safe_name}* — GM Daily Brief\n"
+        f"{rpt.strftime('%A, %d %b %Y')}"
+    )
+
+    if data["data_missing"]:
+        return (
+            f"{header}\n\n"
+            f"⚠️ No data for yesterday ({data['yesterday']}).\n\n"
+            f"_REHAT Command Center_"
+        )
+
+    def fmt_m(v):
+        return f"{v / 1_000_000:.1f}M"
+
+    def fmt_k(v):
+        if v >= 1_000_000:
+            return f"{v / 1_000_000:.1f}M"
+        return f"{v / 1_000:.0f}K"
+
+    lines = [header, ""]
+    lines.append(f"*Yesterday ({data['yesterday']})*")
+    lines.append(
+        f"💰 Revenue:    Rp {fmt_m(data['yesterday_revenue'])}"
+    )
+    lines.append(
+        f"📊 Occupancy:  {data['yesterday_occ']:.0f}%  |  "
+        f"ADR: Rp {fmt_k(data['yesterday_adr'])}"
+    )
+
+    lines.append("")
+    lines.append(f"*MTD ({data['yesterday'].replace(day=1)} – {data['yesterday']})*")
+    if data["mtd_budget"] is not None:
+        lines.append(
+            f"📅 Revenue:    Rp {fmt_m(data['mtd_revenue'])} / "
+            f"Rp {fmt_m(data['mtd_budget'])} budget "
+            f"({data['mtd_attainment_pct']:.0f}%)"
+        )
+    else:
+        lines.append(f"📅 Revenue:    Rp {fmt_m(data['mtd_revenue'])} (no budget set)")
+
+    lines.append("")
+    lines.append(f"*BOB — next 7 nights ({data['report_date']} – {data['report_date'] + timedelta(days=6)})*")
+    lines.append(f"🔮 Room-nights: {data['bob_7d_rooms']}")
+
     lines.append("")
     lines.append("_REHAT Command Center_")
 
