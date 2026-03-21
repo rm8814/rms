@@ -154,6 +154,26 @@ def render_system_status():
         width="stretch", hide_index=True,
     )
 
+    # Notification History
+    st.markdown("---")
+    st.markdown("**Notification History**")
+    notif_logs = conn.execute("""
+        SELECT property_id, endpoint, status, error_msg, ran_at
+        FROM ingest_log
+        WHERE endpoint IN ('owner_digest', 'gm_digest', 'anomaly_alert')
+        ORDER BY ran_at DESC
+        LIMIT 50
+    """).fetchall()
+
+    if not notif_logs:
+        st.warning("No notification runs yet. Digest jobs fire at 07:00–08:00 WIB.")
+    else:
+        import pandas as pd
+        from config import to_wib_str
+        df_notif = pd.DataFrame([dict(r) for r in notif_logs])
+        df_notif["ran_at"] = df_notif["ran_at"].map(to_wib_str)
+        st.dataframe(df_notif, width="stretch", hide_index=True, height=250)
+
     conn.close()
 
     # Manual trigger
