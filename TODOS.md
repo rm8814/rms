@@ -94,6 +94,28 @@ owners would stop receiving digests with no alert.
 
 ---
 
+## Per-property anomaly alert thresholds
+Add configurable threshold columns to the `properties` table so each property can
+override the global `OCC_LOW_PCT=20`, `OCC_HIGH_PCT=90`, `ADR_DEVIATION_PCT=30`
+defaults when false positives are observed.
+
+**Why:** Fixed global thresholds will produce false positives on properties with
+unusual occupancy patterns (e.g., boutique property that runs 95% occupancy routinely).
+A single false-positive alert erodes owner/GM trust faster than a missed anomaly.
+
+**Pros:** Per-property tuning; removes manual silencing workarounds.
+**Cons:** Adds config surface; premature before any alert has fired in production.
+
+**How to start:** Add `occ_low_pct REAL`, `occ_high_pct REAL`, `adr_deviation_pct REAL`
+to `properties` table as nullable columns. In `detect_anomalies()`, use `COALESCE(prop.occ_low_pct, 20)`
+etc. so global defaults remain if property columns are NULL.
+
+**Trigger:** First false-positive anomaly alert observed in production.
+
+**Priority:** P3 — defer until false positive observed.
+
+---
+
 ## Batch snapshot rebuild into one transaction
 Refactor `ingestion/services.py:_rebuild_snapshot` to rebuild all affected dates
 in a single DB transaction rather than one connection open/commit per date.
